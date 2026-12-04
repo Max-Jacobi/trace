@@ -7,7 +7,8 @@ AthenaK Module
 
   The output is a STRUCTURED_GRID whose POINTS are spherical (r, theta, phi)
   triples rather than Cartesian coordinates, with r varying fastest.  The
-  grid is geometrically (log) spaced in r and uniform in phi; its polar
+  grid is spaced in r as the header's ``r_spacing`` says (log when it does
+  not say) and uniform in phi; its polar
   axis may be uniform in theta or in cos(theta), node- or cell-centred, and
   is detected from the file rather than assumed.  AthenaK writes one
   variable per file, so a single time step is assembled from several files
@@ -39,7 +40,7 @@ import numpy as np
 
 from .file import FileHandler
 from .utils import fill_spherical_ghosts, glob_files, tensor_cell_bounds
-from .interpolators.base import InterpolatorBase
+from .interpolators.base import InterpolatorBase, node_edges, transform_coords
 from .interpolators.coordinate_transformations import CartesianToSpherical
 
 # AthenaK's own scalar names -> the canonical key names the rest of trace
@@ -179,10 +180,11 @@ def scan_vtk(file_path: str) -> dict[str, Any]:
     -------
     dict
         ``dims`` (n_r, n_theta, n_phi), ``n_points``, ``time``,
-        ``points_offset`` (byte offset of the POINTS block) and ``scalars``,
-        a mapping from scalar name to its ``(byte offset, numpy dtype)``.
+        ``points_offset`` (byte offset of the POINTS block), ``scalars``,
+        a mapping from scalar name to its ``(byte offset, numpy dtype)``,
+        and ``r_spacing``/``r_scale`` from the header line (``None`` if absent).
     """
-    info: dict[str, Any] = {'scalars': {}, 'time': None}
+    info: dict[str, Any] = {'scalars': {}, 'time': None, 'r_spacing': None, 'r_scale': None}
     n_point_data = 0
 
     with open(file_path, 'rb') as f:
@@ -203,6 +205,12 @@ def scan_vtk(file_path: str) -> dict[str, Any]:
             keyword = words[0]
 
             if keyword.startswith(b'#'):
+                if words[1:3] == [b'AthenaK', b'data']:
+                    tokens = dict(w.split(b'=', 1) for w in words[3:] if b'=' in w)
+                    if b'r_spacing' in tokens:
+                        info['r_spacing'] = tokens[b'r_spacing'].decode()
+                    if b'r_scale' in tokens:
+                        info['r_scale'] = float(tokens[b'r_scale'])
                 continue
             elif keyword == b'BINARY':
                 pass
@@ -281,6 +289,42 @@ def read_grid(file_path: str, info: dict[str, Any]) -> tuple[np.ndarray, np.ndar
             f"{file_path}'s POINTS are not a separable (r, theta, phi) product grid."
         )
     return r, th, ph
+
+
+def header_rad_transform(r_spacing: str | None, r_scale: float | None) -> str | tuple | None:
+    """Radial transform spec matching the header's ``r_spacing``; log if absent."""
+    if r_spacing is None or r_spacing == 'log':
+        return 'log'
+    if r_spacing == 'linear':
+        return None
+    if r_spacing == 'sinh':
+        if r_scale is None or not r_scale > 0:
+            raise ValueError(f"r_spacing=sinh needs a positive r_scale, got {r_scale!r}.")
+        return ('asinh', float(r_scale))
+    raise ValueError(f"Unknown r_spacing {r_spacing!r} in AthenaK header.")
+
+
+def resolve_rad_transform(requested: str | tuple | None,
+                          r_spacing: str | None,
+                          r_scale: float | None) -> str | tuple | None:
+    """``requested`` unless it is ``"auto"``, in which case the header decides."""
+    if requested == 'auto':
+        return header_rad_transform(r_spacing, r_scale)
+    if requested == 'none':
+        return None
+    return requested
+
+
+def check_radial_spacing(r: np.ndarray, spec: str | tuple | None, file_path: str) -> None:
+    """Raise if ``r`` is not uniformly spaced in the coordinate ``spec`` maps it to."""
+    if len(r) < 3:
+        return
+    dx = np.diff(transform_coords([np.asarray(r, dtype=float)], {0: spec})[0])
+    if not np.allclose(dx, dx.mean(), rtol=1e-3, atol=0.0):
+        raise ValueError(
+            f"{file_path}'s radii are not uniformly spaced under the radial "
+            f"transform {spec!r} that its header implies."
+        )
 
 
 # (file, field) pairs already reported, so a field is not re-reported on
@@ -434,7 +478,7 @@ class AthenaKFileHandler(FileHandler):
         self,
         interpolator: type[InterpolatorBase],
         *args,
-        rad_transform: str | tuple | None = "log",
+        rad_transform: str | tuple | None = "auto",
         file_pattern: str = "*.vtk",
         heavy_neutrinos: str = "sum",
         **kwargs,
@@ -447,11 +491,10 @@ class AthenaKFileHandler(FileHandler):
         self.n_ghosts = interpolator.n_ghosts
         self.heavy_neutrinos = heavy_neutrinos
         super().__init__(interpolator, *args, **kwargs)
-        # Transform spec for the radial axis: "log", ("asinh", scale), or None.
-        # AthenaK's radial grid is geometrically (log) spaced from rmin to
-        # rmax, so "log" is the right default -- see docs/formats/athenak.md.
-        # Older, linearly-spaced dumps need rad_transform="none" explicitly.
-        self.extra_data["rad_transform"] = rad_transform
+        # "auto" takes the transform from the header's r_spacing/r_scale
+        # (log when absent); see docs/formats/athenak.md.
+        self.extra_data["rad_transform"] = resolve_rad_transform(
+            rad_transform, self.extra_data['r_spacing'], self.extra_data['r_scale'])
         signal.signal(signal.SIGINT, self.handler)
 
     def list_files(self, directory: str) -> list[str]:
@@ -466,6 +509,9 @@ class AthenaKFileHandler(FileHandler):
         info = scan_vtk(file_path)
         n_r, n_th, n_ph = info['dims']
         r, th, ph = read_grid(file_path, info)
+        if info['r_spacing'] is not None:
+            check_radial_spacing(r, header_rad_transform(info['r_spacing'], info['r_scale']),
+                                 file_path)
 
         try:
             polar, nodes, flip, node_centred = polar_axis(th)
@@ -495,6 +541,8 @@ class AthenaKFileHandler(FileHandler):
         ph = np.concatenate((ph[0] - d_ph * g[::-1], ph, ph[-1] + d_ph * g))
 
         self.extra_data['r'] = r
+        self.extra_data['r_spacing'] = info['r_spacing']
+        self.extra_data['r_scale'] = info['r_scale']
         self.extra_data['polar'] = polar
         self.extra_data['polar_nodes'] = nodes
         self.extra_data['flip_polar'] = flip
@@ -537,8 +585,9 @@ class AthenaKFileHandler(FileHandler):
         dumped samples. Three conventions have to be honoured, all detected in
         :func:`polar_axis` and recorded in ``extra_data``:
 
-        * the radial axis is geometric, so edges sit at the midpoints in
-          ``ln r``, extrapolated half a step at each end;
+        * radial edges sit at the midpoints in the radial transform's
+          coordinate (``ln r``, ``asinh(r/s)`` or ``r``), extrapolated half a
+          step at each end and clipped at ``r = 0``;
         * the polar axis is uniform in ``theta`` *or* in ``mu = cos(theta)``,
           so edges are built in whichever one it is and only then converted;
         * a node-centred polar axis puts its first and last samples *on* the
@@ -563,10 +612,7 @@ class AthenaKFileHandler(FileHandler):
         d_ph = ph[1] - ph[0]
         ph_edges = np.concatenate((ph - d_ph / 2, [ph[-1] + d_ph / 2]))
 
-        ln_r = np.log(r)
-        mid = (ln_r[:-1] + ln_r[1:]) / 2
-        r_edges = np.exp(np.concatenate((
-            [2 * ln_r[0] - mid[0]], mid, [2 * ln_r[-1] - mid[-1]])))
+        r_edges = np.maximum(node_edges(r, self.extra_data['rad_transform']), 0.0)
 
         if surface_radius is None:
             i_r = slice(None)

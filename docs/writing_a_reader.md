@@ -168,7 +168,9 @@ resampling:
 
 - **Radial**: pass `coord_transforms={0: "log"}` for a geometrically spaced
   grid, or `("asinh", scale)` for a lin-log one. Exposed on the CLI as
-  `--rad-transform`. A non-uniform radial axis is fine untransformed too,
+  `--rad-transform`. If the file says how its radii are spaced, the handler
+  can pick the transform itself, as `AthenaKFileHandler` does for
+  `rad_transform="auto"`. A non-uniform radial axis is fine untransformed too,
   since `PchipInterpolator3D` uses the actual node array on axis 0 -- the
   transform is about interpolation accuracy, not indexing.
 - **Polar**: `CartesianToSpherical(..., polar="mu")` hands the interpolator

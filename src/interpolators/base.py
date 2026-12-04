@@ -53,6 +53,31 @@ def transform_coords(coords, coord_transforms, context="Coordinate"):
     return out
 
 
+def inverse_transform_coord(x, spec):
+    """Inverse of :func:`transform_coords` for a single axis with transform ``spec``."""
+    x = np.asarray(x)
+    if spec is None:
+        return x
+    name, *params = (spec,) if isinstance(spec, str) else spec
+    if name == "log":
+        return 10.0 ** x
+    if name == "asinh":
+        (scale,) = params
+        return scale * np.sinh(x)
+    raise ValueError(f"Unknown coordinate transform {name!r}.")
+
+
+def node_edges(nodes, spec):
+    """
+    Cell edges around ``nodes``: the midpoints between neighbours in the
+    coordinate transformed by ``spec``, plus half a step past each end.
+    """
+    x = transform_coords([nodes], {0: spec})[0].astype(float)
+    mid = (x[:-1] + x[1:]) / 2
+    edges = np.concatenate(([2 * x[0] - mid[0]], mid, [2 * x[-1] - mid[-1]]))
+    return inverse_transform_coord(edges, spec)
+
+
 class InterpolatorBase(ABC):
     """
     Base class for interpolators backed by shared-memory field arrays.

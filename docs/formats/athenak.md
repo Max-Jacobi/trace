@@ -37,7 +37,7 @@ Each file is a `STRUCTURED_GRID` whose `POINTS` are spherical
 
 ```
 # vtk DataFile Version 3.0
-# AthenaK data at time=6100 cycle=97600 nradii=128 rmin=150 rmax=4096 xc=0 yc=0 zc=0
+# AthenaK data at time=6100 cycle=97600 nradii=150 rmin=20 rmax=4096 xc=0 yc=0 zc=0 theta_spacing=uniform_theta theta_centering=cell r_spacing=sinh r_scale=150
 BINARY
 DATASET STRUCTURED_GRID
 DIMENSIONS 128 128 256          # (n_r, n_theta, n_phi)
@@ -88,7 +88,7 @@ this.
 | Option | Default for this format |
 |---|---|
 | `--file-pattern` | `*.vtk` |
-| `--rad-transform` | `log` (the radial grid is geometrically spaced) |
+| `--rad-transform` | `auto` (from the header's `r_spacing`/`r_scale`, see below) |
 | `--keys` | `V_u_x V_u_y V_u_z T u_t rho r_0 F_nue F_anue F_nux eps_nue eps_anue eps_nux` |
 | `--heavy-neutrinos` | `sum` (see below) |
 
@@ -116,10 +116,28 @@ without touching `analysis/`.
 
 ## Grid conventions
 
-`r` is **geometrically spaced** from `rmin` to `rmax` inclusive, hence
-`--rad-transform log`. Older dumps were linear in `r`; pass
-`--rad-transform none` for those. Either way the radial axis may be
-non-uniform, so this is an accuracy choice rather than a correctness one.
+`r` runs from `rmin` to `rmax` inclusive, spaced as the `<output>` block's
+`r_spacing` asks. AthenaK writes `r_spacing` (and `r_scale` for `sinh`) on
+the `# AthenaK data` header line, and the default `--rad-transform auto`
+picks the matching transform, so the radial axis is uniform in the
+interpolation coordinate:
+
+| header | grid | transform |
+|---|---|---|
+| `r_spacing=log` | geometric | `log` |
+| `r_spacing=sinh r_scale=s` | `r = s sinh(x)`, uniform in `x`: linear for `r << s`, geometric for `r >> s` | `("asinh", s)` |
+| `r_spacing=linear` | uniform in `r` | none |
+| no `r_spacing` (older dumps, explicit `radii` lists) | assumed geometric | `log` |
+
+The reader checks the radii against the header and refuses a file whose
+radii are not uniform under the transform it implies. An explicit
+`--rad-transform` overrides the header; older linear dumps without the
+token need `--rad-transform none`. The radial axis may be non-uniform
+either way, so this is an accuracy choice rather than a correctness one.
+
+The radial cells used by the native seeding and the surface flux have their
+edges at the midpoints between shells in the same transformed coordinate,
+half a step past each end, clipped at `r = 0`.
 `phi` is uniform over `[0, 2*pi)`, and may start at `0` or at `dphi/2` --
 it makes no difference, `phi` is periodic and the ghost zones cover either
 seam.

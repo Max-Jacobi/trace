@@ -17,10 +17,13 @@ from src.athenak import (
     FIELD_MAP,
     AthenaKFileHandler,
     _build_key_specs,
+    header_rad_transform,
     polar_axis,
     read_grid,
+    resolve_rad_transform,
     scan_vtk,
 )
+from src.interpolators.base import node_edges
 from src.utils import fill_spherical_ghosts
 from src.interpolators import PchipInterpolator3D
 
@@ -38,10 +41,23 @@ ATHENAK_SAMPLE_DIR = os.environ.get(
 CONVENTIONS = ["mu_node", "theta_cell"]
 
 
+def radial_grid(n_r, r_min, r_max, spacing="linear", r_scale=None):
+    """The radii AthenaK's ParseRadii builds for r_spacing = ``spacing``."""
+    f = np.linspace(0.0, 1.0, n_r)
+    if spacing == "linear":
+        return r_min + (r_max - r_min) * f
+    if spacing == "log":
+        return r_min * (r_max / r_min) ** f
+    if spacing == "sinh":
+        x0, x1 = np.arcsinh(r_min / r_scale), np.arcsinh(r_max / r_scale)
+        return r_scale * np.sinh(x0 + (x1 - x0) * f)
+    raise ValueError(spacing)
+
+
 def athenak_grid(n_r=12, n_th=10, n_ph=16, r_min=10.0, r_max=50.0,
-                 convention="mu_node"):
+                 convention="mu_node", spacing="linear", r_scale=None):
     """Return the (r, theta, phi) axes of an AthenaK-style spherical grid."""
-    r = np.linspace(r_min, r_max, n_r)
+    r = radial_grid(n_r, r_min, r_max, spacing, r_scale)
     if convention == "mu_node":
         # uniform in cos(theta), poles included, theta descending
         th = np.arccos(np.linspace(-1.0, 1.0, n_th))
@@ -55,11 +71,13 @@ def athenak_grid(n_r=12, n_th=10, n_ph=16, r_min=10.0, r_max=50.0,
     return r, th, ph
 
 
-def write_athenak_vtk(path, r, th, ph, time, fields):
+def write_athenak_vtk(path, r, th, ph, time, fields, header=" r_spacing=linear"):
     """
     Write one AthenaK-layout legacy binary VTK file.
 
-    ``fields`` maps scalar name -> array of shape ``(n_r, n_th, n_ph)``.
+    ``fields`` maps scalar name -> array of shape ``(n_r, n_th, n_ph)``;
+    ``header`` is appended to the ``# AthenaK data`` line; the default
+    matches the linear grid :func:`athenak_grid` builds by default.
     """
     n_r, n_th, n_ph = len(r), len(th), len(ph)
     # File order is phi slowest, r fastest.
@@ -70,7 +88,7 @@ def write_athenak_vtk(path, r, th, ph, time, fields):
 
     with open(path, "wb") as f:
         f.write(b"# vtk DataFile Version 3.0\n")
-        f.write(f"# AthenaK data at time={time} cycle=0 nradii={n_r}\n".encode())
+        f.write(f"# AthenaK data at time={time} cycle=0 nradii={n_r}{header}\n".encode())
         f.write(b"BINARY\nDATASET STRUCTURED_GRID\n")
         f.write(f"DIMENSIONS {n_r} {n_th} {n_ph}\n".encode())
         f.write(f"POINTS {n_r * n_th * n_ph} float\n".encode())
@@ -98,14 +116,25 @@ def sample_field(r, th, ph, seed=0):
 
 
 def make_dataset(tmp_path, times, keys=("dens",), n_r=12, n_th=10, n_ph=16,
-                 convention="mu_node"):
-    """Write one file per (time, key), the way AthenaK splits its output."""
-    r, th, ph = athenak_grid(n_r, n_th, n_ph, convention=convention)
+                 convention="mu_node", r_min=10.0, r_max=50.0, spacing="linear",
+                 r_scale=None, header=None):
+    """
+    Write one file per (time, key), the way AthenaK splits its output.
+
+    ``header`` overrides the r_spacing/r_scale tokens written for ``spacing``;
+    pass ``""`` for an old-style header without them.
+    """
+    r, th, ph = athenak_grid(n_r, n_th, n_ph, r_min, r_max, convention, spacing, r_scale)
+    if header is None:
+        header = f" r_spacing={spacing}"
+        if r_scale is not None:
+            header += f" r_scale={r_scale!r}"
     for i_t, time in enumerate(times):
         for key in keys:
             write_athenak_vtk(
                 tmp_path / f"bhns.{key}.{i_t:05d}.vtk", r, th, ph, time,
                 {key: sample_field(r, th, ph, seed=hash(key) % 7) * (1 + 0.1 * i_t)},
+                header=header,
             )
     return r, th, ph
 
@@ -252,12 +281,6 @@ class TestPolarAxis:
 
 class TestFileHandler:
     def _handler(self, directory, keys, **kwargs):
-        # The synthetic fixtures below use a linear r grid (real AthenaK
-        # dumps are log-spaced, see docs/formats/athenak.md), so tests that
-        # don't care about radial spacing opt out of the class's "log"
-        # default explicitly rather than silently feeding it a non-uniform
-        # axis it isn't meant to have.
-        kwargs.setdefault("rad_transform", None)
         return AthenaKFileHandler(
             interpolator=PchipInterpolator3D,
             directory=str(directory),
@@ -553,23 +576,136 @@ class TestUnusableSamples:
 
 
 class TestRadTransformDefault:
-    def test_default_is_log(self, tmp_path):
-        """
-        AthenaK's radial grid is geometrically (log) spaced from rmin to
-        rmax (see docs/formats/athenak.md), so that must be the handler's
-        own default -- not just run_pipeline.py's --format=athenak default
-        -- since src/athenak_surface.py's direct-construction precedent
-        (and AthenaKFileHandler itself, pre-fix) shows this class is also
-        meant to be built directly, bypassing the CLI.
-        """
-        make_dataset(tmp_path, times=[0.0, 10.0], keys=("dens",))
-        fh = AthenaKFileHandler(
+    @staticmethod
+    def _handler(tmp_path, **kwargs):
+        return AthenaKFileHandler(
             interpolator=PchipInterpolator3D, directory=str(tmp_path),
             keys=["rho"], n_cpu=1, files_per_step=2,
-            interpolator_kwargs={"max_cache_size_GB": 0.05},
+            interpolator_kwargs={"max_cache_size_GB": 0.05}, **kwargs,
         )
+
+    def test_header_without_spacing_is_log(self, tmp_path):
+        make_dataset(tmp_path, times=[0.0, 10.0], spacing="log", header="")
+        fh = self._handler(tmp_path)
         try:
             assert fh.extra_data["rad_transform"] == "log"
+        finally:
+            fh.free_shared_memory()
+
+    @pytest.mark.parametrize("spacing, r_scale, want", [
+        ("log", None, "log"),
+        ("linear", None, None),
+        ("sinh", 20.0, ("asinh", 20.0)),
+    ])
+    def test_header_decides(self, tmp_path, spacing, r_scale, want):
+        make_dataset(tmp_path, times=[0.0, 10.0], spacing=spacing, r_scale=r_scale)
+        fh = self._handler(tmp_path)
+        try:
+            assert fh.extra_data["rad_transform"] == want
+            assert fh.extra_data["r_spacing"] == spacing
+        finally:
+            fh.free_shared_memory()
+
+    def test_explicit_transform_wins(self, tmp_path):
+        make_dataset(tmp_path, times=[0.0, 10.0], spacing="sinh", r_scale=20.0)
+        fh = self._handler(tmp_path, rad_transform=("asinh", 5.0))
+        try:
+            assert fh.extra_data["rad_transform"] == ("asinh", 5.0)
+        finally:
+            fh.free_shared_memory()
+
+    def test_header_inconsistent_with_radii_is_refused(self, tmp_path):
+        make_dataset(tmp_path, times=[0.0, 10.0], spacing="linear",
+                     header=" r_spacing=sinh r_scale=20.0")
+        with pytest.raises(ValueError, match="not uniformly spaced"):
+            self._handler(tmp_path)
+
+    def test_sinh_without_scale_is_refused(self, tmp_path):
+        make_dataset(tmp_path, times=[0.0, 10.0], spacing="sinh", r_scale=20.0,
+                     header=" r_spacing=sinh")
+        with pytest.raises(ValueError, match="r_scale"):
+            self._handler(tmp_path)
+
+    def test_scan_vtk_reads_tokens(self, tmp_path):
+        r, th, ph = athenak_grid(spacing="sinh", r_scale=20.0)
+        path = str(tmp_path / "a.vtk")
+        write_athenak_vtk(path, r, th, ph, 1.0, {"dens": sample_field(r, th, ph)},
+                          header=" xc=0 r_spacing=sinh r_scale=20.000000000000001")
+        info = scan_vtk(path)
+        assert info["r_spacing"] == "sinh"
+        assert info["r_scale"] == pytest.approx(20.0)
+
+    def test_resolve(self):
+        assert resolve_rad_transform("auto", None, None) == "log"
+        assert resolve_rad_transform("none", "sinh", 3.0) is None
+        assert resolve_rad_transform("log", "sinh", 3.0) == "log"
+        assert header_rad_transform("sinh", 3.0) == ("asinh", 3.0)
+        with pytest.raises(ValueError, match="Unknown r_spacing"):
+            header_rad_transform("cubic", None)
+
+
+class TestSinhGrid:
+    """Native cells and interpolation on an AthenaK r_spacing = sinh grid."""
+
+    R_SCALE = 20.0
+
+    def _loaded(self, tmp_path, with_velocity=False, n_r=16, r_min=2.0, r_max=400.0):
+        raw = ("dens",) + (("win_Vx", "win_Vy", "win_Vz") if with_velocity else ())
+        keys = ["rho"] + (list(TestNativeCellWeights.VEL) if with_velocity else [])
+        make_dataset(tmp_path, times=[0.0, 10.0], keys=raw, convention="theta_cell",
+                     n_r=n_r, r_min=r_min, r_max=r_max, spacing="sinh",
+                     r_scale=self.R_SCALE)
+        extra = {"vel_keys": TestNativeCellWeights.VEL} if with_velocity else {}
+        fh = TestFileHandler._handler(None, tmp_path, keys, **extra)
+        fh.load_chunk(0, forward=True)
+        return fh
+
+    def test_radial_edges_are_asinh_midpoints(self, tmp_path):
+        fh = self._loaded(tmp_path)
+        try:
+            r = np.asarray(fh.extra_data["r"], dtype=float)
+            lo, hi, _ = fh.native_cell_weights(0)
+            r_lo, r_hi = np.unique(lo[0]), np.unique(hi[0])
+            x = np.arcsinh(r / self.R_SCALE)
+            np.testing.assert_allclose(np.arcsinh(r_hi[:-1] / self.R_SCALE),
+                                       (x[:-1] + x[1:]) / 2, rtol=1e-12)
+            np.testing.assert_allclose(r_lo[1:], r_hi[:-1], rtol=1e-12)
+            assert np.all((r_lo <= r) & (r < r_hi))
+        finally:
+            fh.free_shared_memory()
+
+    def test_lower_edge_is_clipped_at_the_origin(self, tmp_path):
+        r = radial_grid(8, 0.1, 40.0, "sinh", self.R_SCALE)
+        assert node_edges(r, ("asinh", self.R_SCALE))[0] < 0
+        fh = self._loaded(tmp_path, n_r=8, r_min=0.1, r_max=40.0)
+        try:
+            lo, hi, w = fh.native_cell_weights(0)
+            assert lo[0].min() == 0.0
+            assert np.all(w >= 0)
+        finally:
+            fh.free_shared_memory()
+
+    def test_surface_takes_the_shell_whose_cell_contains_the_radius(self, tmp_path):
+        fh = self._loaded(tmp_path, with_velocity=True)
+        try:
+            r = np.asarray(fh.extra_data["r"])
+            x = np.arcsinh(r / self.R_SCALE)
+            # just inside shell 4's cell, below the ln-r midpoint it would use
+            target = float(self.R_SCALE * np.sinh((x[3] + x[4]) / 2) * 1.001)
+            assert TestNativeCellWeights._containing_shell(fh, target) == 4
+            _, _, w = fh.native_cell_weights(0, surface_radius=target)
+            _, _, w_node = fh.native_cell_weights(0, surface_radius=float(r[4]))
+            np.testing.assert_allclose(w, w_node, rtol=1e-12)
+        finally:
+            fh.free_shared_memory()
+
+    def test_interpolator_reproduces_the_nodes(self, tmp_path):
+        fh = self._loaded(tmp_path)
+        try:
+            got, _ = TestNativeCellWeights._at_nodes(fh, ("rho",))
+            want = fh.native_cell_values(0, ("rho",))
+            got, want = TestNativeCellWeights._comparable(fh, got.ravel(), want.ravel())
+            np.testing.assert_allclose(got, want, rtol=1e-6)
         finally:
             fh.free_shared_memory()
 
@@ -809,11 +945,9 @@ class TestNativeCellWeights:
 
     @staticmethod
     def _containing_shell(fh, radius):
-        """Index of the shell whose cell (edges at the ln-r midpoints) holds `radius`."""
-        ln_r = np.log(np.asarray(fh.extra_data['r'], dtype=float))
-        mid = (ln_r[:-1] + ln_r[1:]) / 2
-        edges = np.exp(np.concatenate(([2 * ln_r[0] - mid[0]], mid,
-                                       [2 * ln_r[-1] - mid[-1]])))
+        """Index of the shell whose cell holds `radius`."""
+        edges = node_edges(np.asarray(fh.extra_data['r'], dtype=float),
+                           fh.extra_data['rad_transform'])
         return int(np.searchsorted(edges, radius, 'right')) - 1
 
     def test_surface_takes_the_shell_whose_cell_contains_the_radius(self, tmp_path):

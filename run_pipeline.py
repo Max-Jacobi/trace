@@ -135,10 +135,9 @@ FORMATS = {
     'athenak': {
         'handler': AthenaKFileHandler,
         'file_pattern': '*.vtk',
-        # AthenaK's spherical grid is geometrically (log) spaced in radius,
-        # from rmin to rmax -- see docs/formats/athenak.md. Older dumps used
-        # a linear grid; pass --rad-transform none for those explicitly.
-        'rad_transform': 'log',
+        # Taken from each dataset's header (r_spacing/r_scale), log when the
+        # header does not say -- see docs/formats/athenak.md.
+        'rad_transform': 'auto',
         # No entropy and no hu_t in AthenaK's dumps. AthenaK evolves a 4th
         # (anux) neutrino species GR-Athena++ doesn't have; the default
         # --heavy-neutrinos=sum folds it into "nux", so these are the same
@@ -269,9 +268,10 @@ def parse_args() -> argparse.Namespace:
                                help="Max cache size per PCHIP x-interpolator (--interpolator=pchip only). "
                                     "Default: auto-computed from free memory, --n-cpu, and the integrator's "
                                     "snapshot count.")
-    interp_group.add_argument('--rad-transform', choices=['log', 'asinh', 'none'], default=None,
+    interp_group.add_argument('--rad-transform', choices=['auto', 'log', 'asinh', 'none'], default=None,
                                help="Coordinate transform applied to the radial axis before interpolation "
-                                    "(default: per --format). 'asinh' requires --rad-scale.")
+                                    "(default: per --format). 'asinh' requires --rad-scale. 'auto' "
+                                    "(--format=athenak only) reads it from the file header.")
     interp_group.add_argument('--rad-scale', type=float, default=None,
                                help="Lin-log transition radius for --rad-transform=asinh (code units).")
 
@@ -401,6 +401,10 @@ def parse_args() -> argparse.Namespace:
 
     if args.rad_transform == 'asinh' and args.rad_scale is None:
         parser.error("--rad-transform=asinh requires --rad-scale")
+    if args.rad_transform == 'auto' and args.format != 'athenak':
+        parser.error("--rad-transform=auto is only supported with --format=athenak")
+    if args.rad_transform == 'auto' and args.rad_scale is not None:
+        parser.error("--rad-scale needs --rad-transform=asinh; 'auto' takes r_scale from the header")
     if args.adm_mass is not None and args.ut_key not in args.keys:
         parser.error(f"--adm-mass needs {args.ut_key!r} (--ut-key) in --keys "
                      "to reconstruct W = -u_t/alpha")
@@ -476,8 +480,8 @@ def build_file_handler(args: argparse.Namespace, interpolator_cls, interpolator_
 
     if args.rad_transform == 'asinh':
         rad_transform = ('asinh', args.rad_scale)
-    elif args.rad_transform == 'log':
-        rad_transform = 'log'
+    elif args.rad_transform in ('log', 'auto'):
+        rad_transform = args.rad_transform
     else:
         rad_transform = None
 
